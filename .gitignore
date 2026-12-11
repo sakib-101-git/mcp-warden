@@ -29,3 +29,6 @@ id_rsa*
 # OS
 .DS_Store
 Thumbs.db
+
+# Demo runtime state
+demo-workspace/

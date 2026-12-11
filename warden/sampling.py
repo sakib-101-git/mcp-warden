@@ -81,7 +81,7 @@ def parse_yes_no(text: str) -> tuple[bool, str]:
         return False, first[2:].lstrip(" :.-—") or "not suspicious"
     # Ambiguous output → treat as NOT suspicious (this layer must never raise a
     # flag on a parsing accident; false anomalies erode the signal).
-    return False, f"unpar-seable model output, treated as NO: {first[:80]!r}"
+    return False, f"unparseable model output, treated as NO: {first[:80]!r}"
 
 
 # ---- backends ----------------------------------------------------------------
@@ -163,9 +163,9 @@ class OllamaSampling(SamplingBackend):
 
     name = "ollama"
 
-    def __init__(self, model: str = "llama3.2", host: str = "http://localhost:11434") -> None:
-        self.model = model
-        self.host = host
+    def __init__(self, model: str | None = None, host: str | None = None) -> None:
+        self.model = model or os.environ.get("WARDEN_OLLAMA_MODEL", "llama3.2")
+        self.host = (host or os.environ.get("WARDEN_OLLAMA_HOST", "http://localhost:11434")).rstrip("/")
 
     def is_configured(self) -> bool:
         return bool(self.host)
@@ -218,6 +218,47 @@ class NativeMCPSampling(SamplingBackend):
         return getattr(block, "text", "") if block else ""
 
 
+class HostedSampling(SamplingBackend):
+    """A hosted model over the Anthropic Messages API (stdlib urllib, no SDK).
+
+    Needs `ANTHROPIC_API_KEY` and `WARDEN_SAMPLING_MODEL` (the model id to use).
+    Only the anonymized server/tool/verdict trace is sent — never arguments,
+    results or reasons. `WARDEN_SAMPLING_URL` overrides the endpoint (e.g. a
+    gateway or proxy that speaks the same API)."""
+
+    name = "hosted"
+    API_URL = "https://api.anthropic.com/v1/messages"
+
+    def __init__(self, api_key: str | None = None, model: str | None = None, url: str | None = None) -> None:
+        self.api_key = api_key if api_key is not None else os.environ.get("ANTHROPIC_API_KEY", "")
+        self.model = model if model is not None else os.environ.get("WARDEN_SAMPLING_MODEL", "")
+        self.url = url or os.environ.get("WARDEN_SAMPLING_URL", self.API_URL)
+
+    def is_configured(self) -> bool:
+        return bool(self.api_key and self.model)
+
+    async def complete(self, system: str, user: str) -> str:
+        import urllib.request
+
+        def run() -> str:
+            body = json.dumps({
+                "model": self.model,
+                "max_tokens": 200,
+                "system": system,
+                "messages": [{"role": "user", "content": user}],
+            }).encode()
+            req = urllib.request.Request(self.url, data=body, method="POST", headers={
+                "content-type": "application/json",
+                "x-api-key": self.api_key,
+                "anthropic-version": "2023-06-01",
+            })
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read())
+            return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+
+        return await asyncio.to_thread(run)
+
+
 def select_backend(name: str, *, session_provider: Callable[[], Any] | None = None) -> SamplingBackend:
     """Map a config string to a backend instance, falling back to NullSampling if
     the requested backend isn't actually available (fail safe: the feature turns
@@ -230,6 +271,8 @@ def select_backend(name: str, *, session_provider: Callable[[], Any] | None = No
         candidate = ClaudeCLISampling()
     elif name == "ollama":
         candidate = OllamaSampling()
+    elif name == "hosted":
+        candidate = HostedSampling()
     elif name == "native":
         candidate = NativeMCPSampling(session_provider or (lambda: None))
     else:

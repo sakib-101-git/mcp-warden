@@ -158,6 +158,11 @@ class PolicyEngine:
             if over is not None:
                 return verdict(Verdict.BLOCKED, f"{over} [{rule.describe()}]", rule=rule.index)
 
+        # An elicit call counts against the rate limit just like an allow: a
+        # human being asked 3,000 times a minute is its own denial of service.
+        if rule.rate_limit and self.rate_limiter is None:
+            self._record_call(agent, server, tool)
+
         # ---- elicit ----------------------------------------------------------
         if rule.action == "elicit":
             # Phase 5's gate consumes this: PENDING parks the call until a human
@@ -169,8 +174,6 @@ class PolicyEngine:
                 rule=rule.index,
             )
 
-        if self.rate_limiter is None:  # the shared limiter already recorded above
-            self._record_call(agent, server, tool)
         return verdict(Verdict.ALLOWED, f"allowed by {rule.describe()}", rule=rule.index)
 
     # ---- list-time visibility ------------------------------------------------
