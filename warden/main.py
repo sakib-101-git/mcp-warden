@@ -18,8 +18,8 @@ Two invariants this file must never violate:
   * **Fail closed.** If a security layer raises, the call is BLOCKED — never
     waved through. A crashed guard is a locked door, not an open one.
 
-Live: identity (Phase 3), integrity (Phase 2), policy (Phase 3).
-Stubs marked inline: inspector (4), elicitation (5), ledger (6), sampling (7).
+Every layer is live: identity, integrity, policy, inspector, elicitation,
+ledger, the out-of-band sampling review, and the dashboard API.
 """
 
 from __future__ import annotations
@@ -139,10 +139,23 @@ def _current_session():
 SAMPLER = MetaReviewer(
     ledger=LEDGER,
     backend=select_backend(CFG.sampling.backend, session_provider=_current_session),
-    on_flag=lambda decision: LEDGER.append(decision),
+    on_flag=lambda decision: _record_sampling_flag(decision),
     every=CFG.sampling.every,
     window=CFG.sampling.window,
 )
+
+def _record_sampling_flag(decision: Decision) -> None:
+    """A meta-review flag is audited like any verdict and surfaced live."""
+    row = LEDGER.append(decision)
+    try:
+        HUB.record_call({
+            "id": row["seq"], "ts": decision.ts, "server": decision.server,
+            "tool": decision.tool, "agent": decision.agent,
+            "verdict": decision.verdict.value, "reason": decision.reason, "latency_ms": None,
+        })
+    except Exception:
+        log.debug("dashboard sampling publish failed — ignoring", exc_info=True)
+
 
 # ---- Ingress: the MCP server role we present to the host --------------------
 server = Server("mcp-warden")
@@ -308,7 +321,9 @@ async def handle_call_tool(name: str, arguments: dict):
 
         # ---- 6. Forward -----------------------------------------------------
         result = await egress.call_tool(real_name, arguments)
-        content = result.content
+        content = list(result.content or [])
+        structured = getattr(result, "structuredContent", None)
+        is_error = bool(getattr(result, "isError", False))
 
         # ---- 7. Inspect(result) ------------------------------- (Phase 4) ---
         # Results are a first-class injection/exfil vector (A4). Flag injection/
@@ -316,8 +331,8 @@ async def handle_call_tool(name: str, arguments: dict):
         # closed — we must NOT hand the host an unscanned result that might carry
         # a secret, so we refuse it rather than return the raw content.
         try:
-            content, res_decision = INSPECTOR.scan_result(
-                content, agent=agent, server=server_name, tool=real_name)
+            content, structured, res_decision = INSPECTOR.scan_call_result(
+                content, structured, agent=agent, server=server_name, tool=real_name)
             if res_decision.flagged:
                 log.warning("FLAG(incoming) %s", res_decision)
                 flag_decision = res_decision  # a result flag outranks an arg flag as the headline
@@ -330,13 +345,18 @@ async def handle_call_tool(name: str, arguments: dict):
         # Headline verdict for the audit row: a flag (if any) is most salient;
         # else the human approval (if this was an elicit call); else a clean allow.
         outcome = flag_decision or elicit_decision or Decision(
-            Verdict.ALLOWED, reason="passed all checks", layer="pipeline",
-            server=server_name, tool=real_name, agent=agent)
+            Verdict.ALLOWED,
+            reason="passed all checks" + (" (the downstream tool returned an error)" if is_error else ""),
+            layer="pipeline", server=server_name, tool=real_name, agent=agent)
 
         result_text = _content_text(content)
         # ---- 9. Return ------------------------------------------------------
+        # Hand back a full CallToolResult so the downstream's `isError` and its
+        # (redacted) `structuredContent` survive the hop. Returning bare content
+        # would turn a downstream error into a success, and would make every
+        # tool that declares an outputSchema fail the SDK's output validation.
         log.info("call_tool → %s: %s returned %d content items", agent, name, len(content))
-        return content
+        return types.CallToolResult(content=content, structuredContent=structured, isError=is_error)
 
     finally:
         # ---- 8. Audit append — EVERY verdict, allow or block --- (Phase 6) ---
@@ -557,14 +577,34 @@ def _start_api() -> None:
 
     def resolve_pending(pending_id: str, approved: bool) -> bool:
         # A gate's asyncio.Event may only be set from the loop thread; the API
-        # runs on worker threads, so marshal the resolve back onto the loop.
-        loop.call_soon_threadsafe(GATE.resolve, pending_id, approved, "dashboard")
-        return True
+        # runs on worker threads, so marshal the resolve back onto the loop and
+        # wait (briefly) for its real answer: False for an unknown, expired or
+        # already-answered id.
+        async def _do() -> bool:
+            return GATE.resolve(pending_id, approved, "dashboard")
+
+        fut = asyncio.run_coroutine_threadsafe(_do(), loop)
+        try:
+            return bool(fut.result(timeout=5))
+        except Exception:
+            log.exception("dashboard resolve of %s failed", pending_id)
+            return False
+
+    def reapprove(server_name: str, tool_name: str) -> dict:
+        # Re-pin what the server last tried to serve (the definition the human
+        # just reviewed), and record the human decision in the audit chain.
+        decision = INTEGRITY.reapprove(server_name, tool_name)
+        row = None
+        if not decision.blocked:
+            decision.agent = "dashboard"
+            row = LEDGER.append(decision)
+        return {"ok": not decision.blocked, "reason": decision.reason,
+                "seq": row["seq"] if row else None}
 
     try:
         API = WardenAPI(
             ledger=LEDGER, integrity=INTEGRITY, gate=GATE, pool=POOL,
-            config=CFG, hub=HUB, resolve_pending=resolve_pending,
+            config=CFG, hub=HUB, resolve_pending=resolve_pending, reapprove=reapprove,
         )
         API.start(host=CFG.api.host, port=port)
     except Exception:
@@ -572,5 +612,10 @@ def _start_api() -> None:
         log.exception("dashboard API failed to start — continuing without it")
 
 
-if __name__ == "__main__":
+def run() -> None:
+    """Console-script entry point (`mcp-warden`)."""
     asyncio.run(main())
+
+
+if __name__ == "__main__":
+    run()
