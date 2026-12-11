@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCP Warden</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="shield" aria-hidden="true"></span>
+      <div>
+        <h1>MCP Warden</h1>
+        <p class="sub">Zero-trust gateway for MCP tool calls</p>
+      </div>
+    </div>
+    <div class="conn" id="conn" role="status" aria-live="polite">
+      <span class="dot"></span><span class="conn-label">Connecting…</span>
+    </div>
+  </header>
+
+  <section class="auth hidden" id="auth">
+    <form id="auth-form">
+      <label for="token">This Warden needs an API token (<code>WARDEN_API_TOKEN</code>).</label>
+      <div class="row">
+        <input id="token" type="password" autocomplete="off" placeholder="Paste the token">
+        <button type="submit" class="btn primary">Unlock</button>
+      </div>
+    </form>
+  </section>
+
+  <main>
+    <section class="kpis" id="kpis" aria-label="Summary">
+      <div class="kpi"><span class="kpi-label">Total calls</span><span class="kpi-value" data-kpi="total">–</span></div>
+      <div class="kpi"><span class="kpi-label">Today</span><span class="kpi-value" data-kpi="today">–</span></div>
+      <div class="kpi bad"><span class="kpi-label">Blocked</span><span class="kpi-value" data-kpi="blocked">–</span></div>
+      <div class="kpi warn"><span class="kpi-label">Flagged</span><span class="kpi-value" data-kpi="flagged">–</span></div>
+      <div class="kpi accent"><span class="kpi-label">Awaiting you</span><span class="kpi-value" data-kpi="pending">–</span></div>
+      <div class="kpi"><span class="kpi-label">Servers</span><span class="kpi-value" data-kpi="servers">–</span></div>
+    </section>
+
+    <section class="panel attention hidden" id="pending-panel" aria-labelledby="pending-h">
+      <div class="panel-head">
+        <h2 id="pending-h">Waiting for your approval</h2>
+        <span class="hint">Calls are denied automatically if nobody answers in time.</span>
+      </div>
+      <ul class="cards" id="pending-list"></ul>
+    </section>
+
+    <section class="panel danger hidden" id="quarantine-panel" aria-labelledby="quarantine-h">
+      <div class="panel-head">
+        <h2 id="quarantine-h">Changed tool definitions (possible rug pull)</h2>
+        <span class="hint">Blocked until you read the diff and re-approve.</span>
+      </div>
+      <ul class="cards" id="quarantine-list"></ul>
+    </section>
+
+    <div class="grid">
+      <section class="panel wide" aria-labelledby="traffic-h">
+        <div class="panel-head">
+          <h2 id="traffic-h">Live traffic</h2>
+          <div class="chips" role="group" aria-label="Filter by verdict">
+            <button class="chip active" data-filter="all">All</button>
+            <button class="chip" data-filter="allowed">Allowed</button>
+            <button class="chip" data-filter="blocked">Blocked</button>
+            <button class="chip" data-filter="flagged">Flagged</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data">
+            <thead><tr><th>Time</th><th>Agent</th><th>Tool</th><th>Verdict</th><th>Reason</th><th class="num">ms</th></tr></thead>
+            <tbody id="traffic-body"></tbody>
+          </table>
+          <p class="empty" id="traffic-empty">No tool calls yet. Calls appear here the moment a host makes them.</p>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="chart-h">
+        <div class="panel-head"><h2 id="chart-h">Calls, last 7 days</h2></div>
+        <div class="bars" id="bars" aria-label="Calls per day"></div>
+        <h3>Most used tools</h3>
+        <ol class="top" id="top-tools"></ol>
+      </section>
+
+      <section class="panel" aria-labelledby="servers-h">
+        <div class="panel-head"><h2 id="servers-h">Downstream servers</h2></div>
+        <ul class="servers" id="servers"></ul>
+      </section>
+
+      <section class="panel wide" aria-labelledby="audit-h">
+        <div class="panel-head">
+          <h2 id="audit-h">Audit log</h2>
+          <div class="actions">
+            <span class="verify-result" id="verify-result" role="status"></span>
+            <button class="btn" id="verify-btn">Verify chain</button>
+            <button class="btn" id="export-jsonl">Export JSONL</button>
+            <button class="btn ghost" id="export-csv">CSV</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data">
+            <thead><tr><th class="num">#</th><th>Time</th><th>Agent</th><th>Tool</th><th>Verdict</th><th>Reason</th><th>Entry hash</th></tr></thead>
+            <tbody id="audit-body"></tbody>
+          </table>
+          <p class="empty" id="audit-empty">The audit log is empty.</p>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="foot">
+    <span id="health"></span>
+  </footer>
+
+  <template id="tpl-pending">
+    <li class="card">
+      <div class="card-main">
+        <p class="what"></p>
+        <p class="meta"></p>
+        <pre class="args"></pre>
+      </div>
+      <div class="card-actions">
+        <button class="btn primary" data-act="approve">Approve</button>
+        <button class="btn danger" data-act="deny">Deny</button>
+      </div>
+    </li>
+  </template>
+
+  <template id="tpl-quarantine">
+    <li class="card">
+      <div class="card-main">
+        <p class="what"></p>
+        <p class="meta"></p>
+        <pre class="diff"></pre>
+      </div>
+      <div class="card-actions">
+        <button class="btn" data-act="reapprove">Re-approve</button>
+      </div>
+    </li>
+  </template>
+</body>
+</html>

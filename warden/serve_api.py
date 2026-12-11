@@ -49,12 +49,24 @@ def main() -> None:
 
     ledger = PgLedger(cfg.cluster.postgres_dsn)
     integrity = PgIntegrityChecker(cfg.cluster.postgres_dsn)
+
+    def reapprove(server: str, tool: str) -> dict:
+        # Pins are shared in Postgres, so any instance can re-pin; the decision
+        # is recorded in the same shared audit chain.
+        decision = integrity.reapprove(server, tool)
+        row = None
+        if not decision.blocked:
+            decision.agent = "dashboard"
+            row = ledger.append(decision)
+        return {"ok": not decision.blocked, "reason": decision.reason,
+                "seq": row["seq"] if row else None}
+
     api = WardenAPI(
         ledger=ledger, integrity=integrity, gate=_EmptyGate(), pool=_EmptyPool(),
-        config=cfg, hub=EventHub(), resolve_pending=lambda i, a: False,
+        config=cfg, hub=EventHub(), resolve_pending=lambda i, a: False, reapprove=reapprove,
     )
     port = int(os.environ.get("WARDEN_API_PORT", "8787"))
-    api.start("0.0.0.0", port)  # bind all interfaces so the LB can reach it
+    api.start(os.environ.get("WARDEN_API_HOST", "0.0.0.0"), port)  # all interfaces so the LB can reach it
     log.info("read-only cluster API instance (%s) serving on :%d",
              os.environ.get("INSTANCE", "warden"), port)
     try:
