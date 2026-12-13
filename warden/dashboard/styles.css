@@ -69,6 +69,7 @@ code, pre { font-family: var(--mono); }
 .auth { max-width: 560px; margin: 24px auto 0; padding: 16px; background: var(--panel);
   border: 1px solid var(--border); border-radius: var(--radius); }
 .auth .row { display: flex; gap: 8px; margin-top: 8px; }
+.auth .auth-err { margin: 8px 0 0; color: var(--red); }
 .auth input { flex: 1; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
   background: var(--panel-2); color: var(--text); }
 

@@ -47,6 +47,7 @@ def make_api(tmp_path, *, token=None, host="127.0.0.1"):
 
     def reapprove(server, tool):
         d = integrity.reapprove(server, tool)
+        d.agent = "dashboard"  # as main.py records it
         row = None if d.blocked else ledger.append(d)
         return {"ok": not d.blocked, "reason": d.reason, "seq": row["seq"] if row else None}
 
@@ -138,6 +139,24 @@ def test_quarantine_and_audited_reapprove(served):
     assert "re-approved" in ledger.all()[0]["reason"]
     assert api(a.port, "/api/quarantine")[1] == []
     assert api(a.port, "/api/quarantine/demo/add/reapprove", method="POST", headers=W)[0] == 409
+    # the re-approval is in the audit log but is not counted as a tool call
+    assert api(a.port, "/api/analytics")[1]["kpis"]["total"] == 0
+
+
+def test_today_and_chart_use_local_days(served):
+    import time
+    from datetime import datetime, timedelta
+
+    a, ledger, *_ = served
+    now = datetime.now()
+    yesterday_noon = now.replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(days=1)
+    ledger.append(Decision(Verdict.ALLOWED, server="demo", tool="t", agent="a"))
+    with ledger._connect() as c:  # backdate the row to yesterday, local time
+        c.execute("UPDATE audit SET ts=? WHERE seq=1", (time.mktime(yesterday_noon.timetuple()),))
+    ledger.append(Decision(Verdict.ALLOWED, server="demo", tool="t", agent="a"))
+    an = api(a.port, "/api/analytics")[1]
+    assert an["kpis"]["total"] == 2 and an["kpis"]["today"] == 1
+    assert an["last7days"][-2:] == [1, 1]
 
 
 def test_token_protects_everything_but_health(tmp_path):

@@ -11,6 +11,8 @@ const state = {
   writeEnabled: true,
   stream: null,
   refreshTimer: null,
+  pollTimer: null,
+  locked: false, // the API answered 401: wait for a token, open no stream
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -76,15 +78,25 @@ async function api(path, opts = {}) {
 }
 
 function showAuth() {
+  const tried = Boolean(state.token);
+  state.locked = true;
+  if (state.stream) { state.stream.close(); state.stream = null; }
   $("#auth").classList.remove("hidden");
+  // A token that was entered (or saved from earlier) and still got a 401 is wrong.
+  $("#auth-err").classList.toggle("hidden", !tried);
+  if (!tried) $("#token").focus();
   setConn("down", "Locked");
 }
 
 $("#auth-form").addEventListener("submit", (e) => {
   e.preventDefault();
   state.token = $("#token").value.trim();
-  sessionStorage.setItem("wardenToken", state.token);
+  if (state.token) sessionStorage.setItem("wardenToken", state.token);
+  else sessionStorage.removeItem("wardenToken");
+  state.locked = false;
   $("#auth").classList.add("hidden");
+  $("#auth-err").classList.add("hidden");
+  setConn("", "Connecting…");
   start();
 });
 
@@ -314,7 +326,7 @@ async function refreshAll(withTraffic = true) {
     loadAnalytics(), loadServers(), withTraffic ? loadTraffic() : null, loadPending(), loadQuarantine(), loadAudit(),
   ]);
   const failed = results.filter((r) => r.status === "rejected");
-  if (failed.length && !state.stream) setConn("down", "Gateway unreachable");
+  if (failed.length && !state.stream && !state.locked) setConn("down", "Gateway unreachable");
 }
 
 function refreshSoon(withTraffic = true) {
@@ -328,7 +340,12 @@ function openStream() {
   const es = new EventSource(`/api/stream${qs}`);
   state.stream = es;
   es.onopen = () => setConn("live", "Live");
-  es.onerror = () => setConn("down", "Reconnecting…");
+  es.onerror = () => {
+    if (state.locked || state.stream !== es) return;
+    // CLOSED means the browser gave up (an HTTP error, not a dropped line);
+    // the safety-net poll below opens a new stream.
+    setConn("down", es.readyState === EventSource.CLOSED ? "Disconnected" : "Reconnecting…");
+  };
   es.onmessage = (msg) => {
     let ev;
     try { ev = JSON.parse(msg.data); } catch { return; }
@@ -352,16 +369,18 @@ async function start() {
   } catch (e) {
     setConn("down", "Gateway unreachable");
   }
-  try {
-    await refreshAll();
-  } catch (e) {
-    if (e.message === "unauthorized") return;
-  }
+  await refreshAll().catch(() => {});
+  if (state.locked) return; // the token form is showing; start() runs again on submit
   openStream();
   if (state.pollTimer) return;
   // A slow safety-net poll: the stream drives updates, this catches anything
-  // the stream missed (e.g. while the tab was asleep).
-  state.pollTimer = setInterval(() => refreshAll().catch(() => {}), 15000);
+  // the stream missed (e.g. while the tab was asleep) and reopens a stream the
+  // browser gave up on.
+  state.pollTimer = setInterval(() => {
+    if (state.locked) return;
+    refreshAll().catch(() => {});
+    if (!state.stream || state.stream.readyState === EventSource.CLOSED) openStream();
+  }, 15000);
 }
 
 start();

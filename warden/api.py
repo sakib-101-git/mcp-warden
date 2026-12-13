@@ -75,6 +75,10 @@ WRITE_HEADER = "X-Warden-Request"
 # handler) so it reads next to the enum it mirrors.
 _BLOCKED = {v.value for v in TERMINAL_BLOCK}
 _FLAGGED = {v.value for v in FLAG_VERDICTS}
+# Audit rows written by an operator rather than by a host's tool call (a
+# re-approval from the dashboard or from warden-admin). They stay in the audit
+# log, but they are not tool calls, so the call counts leave them out.
+ADMIN_AGENTS = frozenset({"dashboard", "warden-admin"})
 
 
 def _iso(ts: float) -> str:
@@ -310,21 +314,25 @@ class WardenAPI:
         return self.loopback_only or bool(self.token)
 
     def analytics(self) -> dict[str, Any]:
-        rows = _safe(lambda: self.ledger.all(), [])
-        now = time.time()
-        midnight = now - (now % 86400)
+        rows = [r for r in _safe(lambda: self.ledger.all(), []) if r.get("agent") not in ADMIN_AGENTS]
+        # Days are the gateway host's local calendar days, so "Today" starts at
+        # the operator's midnight, not UTC midnight.
+        today_date = datetime.now().date()
+
+        def days_ago(ts: float) -> int:
+            return (today_date - datetime.fromtimestamp(ts).date()).days
 
         blocked = sum(1 for r in rows if r["verdict"] in _BLOCKED)
         flagged = sum(1 for r in rows if r["verdict"] in _FLAGGED)
-        today = sum(1 for r in rows if r["ts"] >= midnight)
+        today = sum(1 for r in rows if days_ago(r["ts"]) == 0)
         pending = len(_safe(lambda: self.gate.pending_list(), []))
 
         # Calls per day for the last 7 days, oldest → newest (chart order).
         last7 = [0] * 7
         for r in rows:
-            days_ago = int((midnight - (r["ts"] - (r["ts"] % 86400))) // 86400)
-            if 0 <= days_ago < 7:
-                last7[6 - days_ago] += 1
+            n = days_ago(r["ts"])
+            if 0 <= n < 7:
+                last7[6 - n] += 1
 
         counts: dict[str, int] = {}
         for r in rows:

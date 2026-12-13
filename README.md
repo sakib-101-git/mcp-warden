@@ -287,6 +287,10 @@ server behind it. The Postgres and Redis tests run when
 `WARDEN_TEST_POSTGRES_DSN` and `WARDEN_TEST_REDIS_URL` are set; CI runs them
 against service containers.
 
+`tests/test_dashboard_ui.py` drives the dashboard page itself against a running
+Warden and clicks every control. It needs Node and `npm ci` in
+`tests/dashboard`, and skips without them.
+
 ## Connect to Claude Desktop
 
 **Config file:**
