@@ -61,9 +61,9 @@ policy:
     action: block
 
   # -- filesystem -----------------------------------------------------------
-  # Reads are allowed only inside the workspace. `path_within` canonicalizes the
-  # path (expanding ~, collapsing .., following symlinks) and requires it to land
-  # inside a root — this is where ~/.ssh/id_rsa and /work/../../etc/passwd both
+  # Reads are allowed only inside the workspace. `path_within` canonicalizes
+  # every path argument (`path`, `repo_path`, each entry of `paths`, …: expanding
+  # ~, collapsing .., following symlinks) and requires each to land inside a root — this is where ~/.ssh/id_rsa and /work/../../etc/passwd both
   # die. Paths here resolve relative to THIS FILE's directory.
   - match: { server: filesystem, tool: read_file }
     action: allow
@@ -85,7 +85,8 @@ policy:
       path_within: ["./workspace"]
 
   # -- example: a read-only database grant ----------------------------------
-  # `read_only` rejects SQL write verbs and stacked statements, so a "reporting"
+  # `read_only` rejects SQL writes anywhere in the statement (inside a WITH …
+  # too) and stacked statements, so a "reporting"
   # tool cannot mutate the database; the rate limit turns "a report" into a hard
   # ceiling so it cannot become "a copy of the database".
   # - match: { server: database, tool: query }
