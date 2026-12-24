@@ -257,20 +257,32 @@ class Inspector:
     def scan_result(
         self, content: list[Any], *, agent="", server="", tool=""
     ) -> tuple[list[Any], Decision]:
-        """Incoming: scan every text block of a tool result, redact secrets in
-        place, and return the (possibly rewritten) content plus the verdict."""
+        """Incoming: scan every text a tool result carries — text blocks and the
+        text of embedded resources — redact secrets in place, and return the
+        (possibly rewritten) content plus the verdict.
+
+        Blocks are copied with only their text changed, so annotations and
+        per-block `_meta` survive. Blocks with no text (images, audio, resource
+        links, binary resources) pass through as they came."""
         out: list[Any] = []
         merged = Inspection(findings=[], text="")
         for block in content:
-            text = getattr(block, "text", None)
-            if text is None or getattr(block, "type", None) != "text":
-                out.append(block)  # non-text (images, resources) pass through
-                continue
-            insp = self.scan_text(text)
-            merged.findings.extend(insp.findings)
-            # Only the redacted text is handed onward — the secret never reaches
-            # the model in the clear.
-            out.append(types.TextContent(type="text", text=insp.text))
+            kind = getattr(block, "type", None)
+            if kind == "text" and isinstance(getattr(block, "text", None), str):
+                insp = self.scan_text(block.text)
+                merged.findings.extend(insp.findings)
+                # Only the redacted text is handed onward — the secret never
+                # reaches the model in the clear.
+                out.append(block.model_copy(update={"text": insp.text}))
+            elif kind == "resource" and isinstance(getattr(block.resource, "text", None), str):
+                # An embedded text resource (a file's contents, say) is read by
+                # the model exactly like a text block, so it gets the same scan.
+                insp = self.scan_text(block.resource.text)
+                merged.findings.extend(insp.findings)
+                out.append(block.model_copy(
+                    update={"resource": block.resource.model_copy(update={"text": insp.text})}))
+            else:
+                out.append(block)
         return out, self._decision(merged, "incoming", agent, server, tool)
 
     def scan_structured(self, value: Any) -> tuple[Any, list[Finding]]:
@@ -304,12 +316,36 @@ class Inspector:
         if structured is None:
             return out, None, decision
         redacted, extra = self.scan_structured(structured)
+        return out, redacted, self._with_findings(decision, extra, agent, server, tool)
+
+    def scan_tool_result(
+        self, result: types.CallToolResult, *, agent="", server="", tool=""
+    ) -> tuple[types.CallToolResult, Decision]:
+        """Scan a downstream's CallToolResult and build the one to hand the host.
+
+        Every field the spec defines comes back: content (every block type),
+        structuredContent, isError and `_meta` — each string in them scanned
+        and secrets redacted. Fields the spec does not define are dropped
+        rather than forwarded unscanned."""
+        content, structured, decision = self.scan_call_result(
+            list(result.content or []), result.structuredContent, agent=agent, server=server, tool=tool)
+        meta = result.meta
+        if meta is not None:
+            meta, extra = self.scan_structured(meta)
+            decision = self._with_findings(decision, extra, agent, server, tool)
+        out = types.CallToolResult(content=content, structuredContent=structured,
+                                   isError=bool(result.isError), _meta=meta)
+        return out, decision
+
+    def _with_findings(self, decision: Decision, extra: list[Finding],
+                       agent: str, server: str, tool: str) -> Decision:
+        """Fold more findings into an incoming verdict."""
         if not extra:
-            return out, redacted, decision
+            return decision
         prior = [Finding(f["pattern"], f["category"], f["snippet"], (0, 0), f["redacted"])
                  for f in decision.details.get("findings", [])]
         merged = Inspection(findings=prior + extra, text="")
-        return out, redacted, self._decision(merged, "incoming", agent, server, tool)
+        return self._decision(merged, "incoming", agent, server, tool)
 
     def scan_metadata(self, description: str | None, *, server="", tool="") -> Decision:
         """A tool's description is content the model reads as guidance. Scan it
