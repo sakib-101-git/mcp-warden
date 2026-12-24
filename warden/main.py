@@ -321,9 +321,6 @@ async def handle_call_tool(name: str, arguments: dict):
 
         # ---- 6. Forward -----------------------------------------------------
         result = await egress.call_tool(real_name, arguments)
-        content = list(result.content or [])
-        structured = getattr(result, "structuredContent", None)
-        is_error = bool(getattr(result, "isError", False))
 
         # ---- 7. Inspect(result) ------------------------------- (Phase 4) ---
         # Results are a first-class injection/exfil vector (A4). Flag injection/
@@ -331,8 +328,8 @@ async def handle_call_tool(name: str, arguments: dict):
         # closed — we must NOT hand the host an unscanned result that might carry
         # a secret, so we refuse it rather than return the raw content.
         try:
-            content, structured, res_decision = INSPECTOR.scan_call_result(
-                content, structured, agent=agent, server=server_name, tool=real_name)
+            scanned, res_decision = INSPECTOR.scan_tool_result(
+                result, agent=agent, server=server_name, tool=real_name)
             if res_decision.flagged:
                 log.warning("FLAG(incoming) %s", res_decision)
                 flag_decision = res_decision  # a result flag outranks an arg flag as the headline
@@ -341,6 +338,7 @@ async def handle_call_tool(name: str, arguments: dict):
             outcome = Decision(Verdict.BLOCKED, reason=f"internal error scanning result in inspector: {exc}",
                                layer="inspector", server=server_name, tool=real_name, agent=agent)
             raise WardenBlocked(outcome) from exc
+        is_error = bool(scanned.isError)
 
         # Headline verdict for the audit row: a flag (if any) is most salient;
         # else the human approval (if this was an elicit call); else a clean allow.
@@ -349,14 +347,16 @@ async def handle_call_tool(name: str, arguments: dict):
             reason="passed all checks" + (" (the downstream tool returned an error)" if is_error else ""),
             layer="pipeline", server=server_name, tool=real_name, agent=agent)
 
-        result_text = _content_text(content)
+        result_text = _content_text(scanned.content)
         # ---- 9. Return ------------------------------------------------------
-        # Hand back a full CallToolResult so the downstream's `isError` and its
-        # (redacted) `structuredContent` survive the hop. Returning bare content
-        # would turn a downstream error into a success, and would make every
-        # tool that declares an outputSchema fail the SDK's output validation.
-        log.info("call_tool → %s: %s returned %d content items", agent, name, len(content))
-        return types.CallToolResult(content=content, structuredContent=structured, isError=is_error)
+        # Hand back a full CallToolResult so the downstream's `isError`, its
+        # (redacted) `structuredContent` and `_meta`, and every content block
+        # with its annotations survive the hop. Returning bare content would
+        # turn a downstream error into a success, and would make every tool that
+        # declares an outputSchema fail the SDK's output validation — after the
+        # tool had already run.
+        log.info("call_tool → %s: %s returned %d content items", agent, name, len(scanned.content))
+        return scanned
 
     finally:
         # ---- 8. Audit append — EVERY verdict, allow or block --- (Phase 6) ---
