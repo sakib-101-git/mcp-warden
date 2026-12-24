@@ -57,6 +57,7 @@ log = logging.getLogger("warden.policy")
 PATH_ARG_NAMES = {
     "path", "file", "file_path", "filepath", "filename", "dir", "directory",
     "folder", "src", "source", "dst", "dest", "destination", "target", "output",
+    "paths", "repo_path",
 }
 
 # Same idea for `read_only`: the argument names that carry SQL.
@@ -76,6 +77,31 @@ SQL_WRITE_LEADING = re.compile(
 )
 # `SELECT … INTO newtable` writes a table despite leading with SELECT.
 SQL_SELECT_INTO = re.compile(r"\bSELECT\b.*\bINTO\b", re.IGNORECASE | re.DOTALL)
+# A statement that does not lead with SELECT can still carry its write further in:
+# `WITH x AS (…) DELETE FROM t`, `WITH x AS (DELETE … RETURNING *) SELECT …`,
+# `EXPLAIN ANALYZE DELETE …` (which really deletes). For those, a write verb
+# anywhere blocks, with two exceptions that cannot be the operation itself: a verb
+# right after a quote (`action = 'DELETE'`) or a dot (`t.update`), and the string
+# functions REPLACE(…) / INSERT(…). `FOR UPDATE` is refused too: it takes row locks.
+SQL_LEADING_SELECT = re.compile(r"[\s(]*SELECT\b", re.IGNORECASE)
+SQL_WRITE_EMBEDDED = re.compile(
+    r"(?<![\w'\"`.$@])(?:(UPDATE|DELETE|MERGE|CREATE|EXECUTE)\b|(INSERT|REPLACE)\b(?!\s*\())",
+    re.IGNORECASE,
+)
+SQL_LEADING_COMMENT = re.compile(r"\s*(?:--[^\n]*(?:\n|$)|/\*(.*?)\*/)", re.DOTALL)
+
+
+def _strip_leading_comments(sql: str) -> str | None:
+    """`sql` without the comments before its first keyword, or None if one of them
+    is ambiguous: MySQL runs the body of `/*! … */`, and databases disagree on
+    where a nested comment ends, so either could hide the real first keyword."""
+    pos = 0
+    while m := SQL_LEADING_COMMENT.match(sql, pos):
+        body = m.group(1) or ""
+        if body.startswith("!") or "/*" in body:
+            return None
+        pos = m.end()
+    return sql[pos:].strip()
 
 
 def _strings_in(value: Any) -> Iterable[str]:
@@ -260,7 +286,17 @@ class PolicyEngine:
 
     @staticmethod
     def _check_path_within(roots: list[str], arguments: dict[str, Any]) -> str | None:
-        found = [(k, v) for k, v in arguments.items() if k.lower() in PATH_ARG_NAMES and isinstance(v, str)]
+        found: list[tuple[str, str]] = []
+        for name, value in arguments.items():
+            if name.lower() not in PATH_ARG_NAMES:
+                continue
+            if isinstance(value, str):
+                found.append((name, value))
+            elif isinstance(value, (list, tuple)) and all(isinstance(v, str) for v in value):
+                found.extend((name, v) for v in value)  # e.g. read_multiple_files(paths=[…])
+            elif isinstance(value, (list, tuple, dict)):
+                # A path could be nested in here where we would not check it.
+                return f"argument {name!r} is not a path or a list of paths — failing closed"
         if not found:
             return (
                 "path_within is declared but this call has no path argument "
@@ -305,9 +341,16 @@ class PolicyEngine:
             # write-verb check below only has to reason about one statement.
             if ";" in stripped.rstrip(";"):
                 return f"read_only violated: argument {name!r} stacks multiple SQL statements"
+            stripped = _strip_leading_comments(stripped)
+            if stripped is None:
+                return f"read_only violated: argument {name!r} starts with a comment that could hide a statement"
             hit = SQL_WRITE_LEADING.match(stripped)
             if hit:
                 return f"read_only violated: argument {name!r} begins with the write verb {hit.group(1).upper()!r}"
+            if not SQL_LEADING_SELECT.match(stripped):
+                hit = SQL_WRITE_EMBEDDED.search(stripped)
+                if hit:
+                    return f"read_only violated: argument {name!r} contains the write verb {hit.group(0).upper()!r}"
             if SQL_SELECT_INTO.search(stripped):
                 return f"read_only violated: argument {name!r} uses SELECT … INTO, which writes a new table"
         return None
