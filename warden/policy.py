@@ -17,11 +17,17 @@ THE DEFENSE, in two parts.
    a yes/no question. `read_file` *inside the workspace* is fine;
    `read_file("~/.ssh/id_rsa")` is the attack. The primitives:
 
-   path_within  canonicalize the path (symlinks, `..`, `~`) and require it to
-                land inside an allowed root. This is where the classic
+   path_within  canonicalize every path argument (symlinks, `..`, `~`) and
+                require each to land inside an allowed root — `path`,
+                `repo_path`, each entry of `paths: [...]`, relative `files`
+                resolved against their `repo_path`. This is where the classic
                 `/work/../../etc/passwd` escape dies.
-   read_only    reject SQL write verbs (INSERT/UPDATE/DELETE/DROP/…) and stacked
-                statements, so a "reporting" tool cannot mutate the database.
+   read_only    reject SQL writes (INSERT/UPDATE/DELETE/MERGE/DROP/…) wherever
+                they sit in the statement's code — leading, inside a CTE, after
+                one, under EXPLAIN ANALYZE — plus stacked statements and known
+                state-changing functions, so a "reporting" tool cannot mutate
+                the database. It is a lexical check: pair it with a read-only
+                database role.
    arg_matches  substring/regex deny on argument values — `rm -rf`, `curl … |
                 sh`, whatever your incident report last week was about.
    max_len      a 4 MB "filename" is not a filename; it is either an overflow
@@ -54,54 +60,187 @@ log = logging.getLogger("warden.policy")
 # that finds none of these in a call fails closed (see _check_path_within): a
 # path rule that silently matches nothing is worse than no rule, because the
 # operator believes they are protected.
+#
+# Names are compared after normalising case and separators, so `file_path`,
+# `filePath` and `file-path` are one name. Besides the exact names below, any
+# argument whose LAST word is a path word counts (`repo_path`, `source_path`,
+# `old_path`, `paths`, `files`, `directories`, …): real servers name their path
+# arguments every which way — the official git server says `repo_path`, the
+# official filesystem server says `paths` — and a name we fail to recognise is
+# either a refused valid call or, worse, an unguarded one.
 PATH_ARG_NAMES = {
     "path", "file", "file_path", "filepath", "filename", "dir", "directory",
     "folder", "src", "source", "dst", "dest", "destination", "target", "output",
-    "paths", "repo_path",
+    "cwd", "root", "repo", "repository", "workdir", "workspace",
 }
+PATH_ARG_LAST_WORDS = {
+    "path", "paths", "file", "files", "filepath", "filepaths", "filename", "filenames",
+    "dir", "dirs", "directory", "directories", "folder", "folders", "root", "roots",
+}
+# Arguments that name a base directory other path arguments are relative to:
+# git_add(repo_path="/work/repo", files=["a.txt"]) means /work/repo/a.txt, not
+# a.txt next to wherever Warden was started. The base itself is checked too.
+BASE_DIR_ARG_NAMES = {
+    "repo_path", "repo", "repository", "repo_dir", "repository_path",
+    "cwd", "workdir", "working_dir", "working_directory", "base_dir", "base_path", "root",
+}
+
+
+def _words(name: str) -> list[str]:
+    """`repoPath` / `repo_path` / `repo-path` → ["repo", "path"]."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
+    return [w for w in re.split(r"[^A-Za-z0-9]+", spaced.lower()) if w]
+
+
+def _norm(name: str) -> str:
+    return "_".join(_words(name))
+
+
+def _is_path_arg(name: str) -> bool:
+    words = _words(name)
+    if not words:
+        return False
+    return "_".join(words) in PATH_ARG_NAMES or words[-1] in PATH_ARG_LAST_WORDS
+
 
 # Same idea for `read_only`: the argument names that carry SQL.
 SQL_ARG_NAMES = {"sql", "query", "statement", "stmt", "q"}
 
-# A statement whose FIRST keyword is one of these changes state. Anchoring to the
-# statement start (rather than "the verb appears anywhere") is deliberate: it
-# lets a legitimate read like `SELECT id FROM t WHERE action = 'DELETE'` through
-# — the verb is a string literal, not the operation — while still blocking a
-# real `DELETE FROM t`. Multi-statement injections that try to smuggle a write
-# after the read are caught separately by the stacked-statement check below, so
-# nothing needs the verb to be matched mid-string.
+# A statement whose FIRST keyword is one of these changes state (or session
+# state that guards writes, like `SET transaction_read_only = off`).
 SQL_WRITE_LEADING = re.compile(
-    r"^\s*\(?\s*(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|MERGE|GRANT|"
-    r"REVOKE|ATTACH|DETACH|VACUUM|PRAGMA|EXEC|EXECUTE|CALL)\b",
+    r"^\s*\(?\s*(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|MERGE|UPSERT|GRANT|"
+    r"REVOKE|ATTACH|DETACH|VACUUM|PRAGMA|EXEC|EXECUTE|CALL|DO|SET|RESET|COPY|LOCK|REINDEX|"
+    r"CLUSTER|REFRESH|COMMENT|LOAD|IMPORT|RENAME|PREPARE|DECLARE|NOTIFY|SECURITY|REASSIGN|"
+    r"DISCARD)\b",
     re.IGNORECASE,
 )
-# `SELECT … INTO newtable` writes a table despite leading with SELECT.
+# Verbs that write wherever they appear in the statement's CODE — i.e. outside
+# string literals, quoted identifiers and dollar-quoted bodies. Leading-verb
+# anchoring alone is not enough: `WITH gone AS (DELETE FROM t RETURNING *)
+# SELECT …` leads with WITH, `WITH old AS (SELECT …) DELETE FROM t …` puts the
+# write after the CTE, and `EXPLAIN ANALYZE DELETE …` really runs the DELETE.
+# Because literals are removed first, `WHERE action = 'DELETE'` still passes.
+SQL_WRITE_ANYWHERE = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|MERGE|UPSERT|TRUNCATE|DROP|ALTER|CREATE|GRANT|REVOKE|COPY|"
+    r"ATTACH|DETACH)\b|\bREPLACE\s+INTO\b|\bFOR\s+(?:KEY\s+)?SHARE\b",
+    re.IGNORECASE,
+)
+# `SELECT … INTO newtable` (and MySQL's `INTO OUTFILE`) writes despite leading
+# with SELECT.
 SQL_SELECT_INTO = re.compile(r"\bSELECT\b.*\bINTO\b", re.IGNORECASE | re.DOTALL)
-# A statement that does not lead with SELECT can still carry its write further in:
-# `WITH x AS (…) DELETE FROM t`, `WITH x AS (DELETE … RETURNING *) SELECT …`,
-# `EXPLAIN ANALYZE DELETE …` (which really deletes). For those, a write verb
-# anywhere blocks, with two exceptions that cannot be the operation itself: a verb
-# right after a quote (`action = 'DELETE'`) or a dot (`t.update`), and the string
-# functions REPLACE(…) / INSERT(…). `FOR UPDATE` is refused too: it takes row locks.
-SQL_LEADING_SELECT = re.compile(r"[\s(]*SELECT\b", re.IGNORECASE)
-SQL_WRITE_EMBEDDED = re.compile(
-    r"(?<![\w'\"`.$@])(?:(UPDATE|DELETE|MERGE|CREATE|EXECUTE)\b|(INSERT|REPLACE)\b(?!\s*\())",
+# Functions that change state from inside a plain SELECT. Not exhaustive — a
+# lexical check cannot know every function a database offers — which is why
+# read_only belongs on top of a read-only database role, never instead of one.
+SQL_WRITE_FUNCTIONS = re.compile(
+    r"\b(nextval|setval|set_config|dblink_exec|dblink|lo_import|lo_export|lo_unlink|"
+    r"lo_create|lo_from_bytea|lo_put|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|"
+    r"pg_rotate_logfile|pg_file_write|query_to_xml|query_to_xmlschema|"
+    r"query_to_xml_and_xmlschema)\s*\(",
     re.IGNORECASE,
 )
-SQL_LEADING_COMMENT = re.compile(r"\s*(?:--[^\n]*(?:\n|$)|/\*(.*?)\*/)", re.DOTALL)
+_DOLLAR_TAG = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
 
 
-def _strip_leading_comments(sql: str) -> str | None:
-    """`sql` without the comments before its first keyword, or None if one of them
-    is ambiguous: MySQL runs the body of `/*! … */`, and databases disagree on
-    where a nested comment ends, so either could hide the real first keyword."""
-    pos = 0
-    while m := SQL_LEADING_COMMENT.match(sql, pos):
-        body = m.group(1) or ""
-        if body.startswith("!") or "/*" in body:
-            return None
-        pos = m.end()
-    return sql[pos:].strip()
+def _sql_code_views(sql: str, *, backslash_escapes: bool) -> tuple[str, str] | None:
+    """Split `sql` into what the database will treat as code.
+
+    Returns (code, code_and_comments): string literals, quoted identifiers and
+    dollar-quoted bodies are replaced by a space in both; comments are dropped
+    from the first and kept (with their quote characters neutralised) in the
+    second. Returns None when a literal, identifier or comment never closes —
+    the caller fails closed on that rather than guess where the string ends.
+
+    Databases disagree on details (MySQL reads `\'` inside a string as an
+    escaped quote, standard SQL does not), and a write the lexer files under
+    "string" is a write it misses. So the caller runs this once per reading
+    and refuses the statement if ANY reading finds a write. Keeping comment
+    text in the second view works the same way: whether or not the database
+    agrees that something is a comment, its words are still checked.
+    """
+    code: list[str] = []
+    full: list[str] = []
+    i, n = 0, len(sql)
+
+    def ident_char(j: int) -> bool:
+        return 0 <= j < n and (sql[j].isalnum() or sql[j] in "_$")
+
+    while i < n:
+        c = sql[i]
+        two = sql[i:i + 2]
+        if two == "--" or c == "#":
+            j = sql.find("\n", i)
+            j = n if j == -1 else j
+            body = sql[i:j]
+            code.append(" ")
+            full.append(" " + body.replace("'", " ").replace('"', " ").replace("`", " ").lstrip("-#"))
+            i = j
+            continue
+        if two == "/*":
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if sql.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif sql.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            if depth:
+                return None
+            body = sql[i + 2:j - 2]
+            code.append(" ")
+            full.append(" " + body.replace("'", " ").replace('"', " ").replace("`", " ") + " ")
+            i = j
+            continue
+        if c == "'":
+            # E'…' strings always honour backslash escapes (PostgreSQL).
+            escaped = backslash_escapes or (i > 0 and sql[i - 1] in "eE" and not ident_char(i - 2))
+            j = i + 1
+            while True:
+                if j >= n:
+                    return None
+                if escaped and sql[j] == "\\":
+                    j += 2
+                    continue
+                if sql[j] == "'":
+                    if sql.startswith("''", j):
+                        j += 2
+                        continue
+                    break
+                j += 1
+            code.append(" ")
+            full.append(" ")
+            i = j + 1
+            continue
+        if c in '"`':
+            j = i + 1
+            while True:
+                if j >= n:
+                    return None
+                if sql[j] == c:
+                    if j + 1 < n and sql[j + 1] == c:
+                        j += 2
+                        continue
+                    break
+                j += 1
+            code.append(" ")
+            full.append(" ")
+            i = j + 1
+            continue
+        if c == "$" and not ident_char(i - 1):
+            m = _DOLLAR_TAG.match(sql, i)
+            if m:
+                end = sql.find(m.group(0), m.end())
+                if end == -1:
+                    return None
+                code.append(" ")
+                full.append(" ")
+                i = end + len(m.group(0))
+                continue
+        code.append(c)
+        full.append(c)
+        i += 1
+    return "".join(code), "".join(full)
 
 
 def _strings_in(value: Any) -> Iterable[str]:
@@ -289,22 +428,38 @@ class PolicyEngine:
 
     @staticmethod
     def _check_path_within(roots: list[str], arguments: dict[str, Any]) -> str | None:
+        # Collect every path-like argument. A value may be one path or a list of
+        # them (`paths`, `files`); anything else under a path-like name — a
+        # number, a nested object, a list holding a non-string — is a shape we
+        # cannot check, so it fails closed instead of being quietly skipped.
         found: list[tuple[str, str]] = []
-        for name, value in arguments.items():
-            if name.lower() not in PATH_ARG_NAMES:
+        for key, value in arguments.items():
+            if not _is_path_arg(key) or value is None:
                 continue
             if isinstance(value, str):
-                found.append((name, value))
-            elif isinstance(value, (list, tuple)) and all(isinstance(v, str) for v in value):
-                found.extend((name, v) for v in value)  # e.g. read_multiple_files(paths=[…])
-            elif isinstance(value, (list, tuple, dict)):
-                # A path could be nested in here where we would not check it.
-                return f"argument {name!r} is not a path or a list of paths — failing closed"
+                found.append((key, value))
+            elif isinstance(value, list) and all(isinstance(v, str) for v in value):
+                # An empty list names no path, so on its own it counts as "no
+                # path argument" below and fails closed.
+                found.extend((f"{key}[{i}]", v) for i, v in enumerate(value))
+            else:
+                return (
+                    f"argument {key!r} looks like a path but holds a "
+                    f"{type(value).__name__} Warden cannot check — failing closed"
+                )
         if not found:
             return (
                 "path_within is declared but this call has no path argument "
-                f"(looked for {sorted(PATH_ARG_NAMES)}) — failing closed"
+                f"(looked for {sorted(PATH_ARG_NAMES)} and names ending in "
+                f"{sorted(PATH_ARG_LAST_WORDS)}) — failing closed"
             )
+
+        # A base directory (repo_path, cwd, …) anchors relative paths in the
+        # other arguments. With no base, a relative path resolves against
+        # Warden's own working directory, as before.
+        bases = [v for k, v in arguments.items()
+                 if _norm(k) in BASE_DIR_ARG_NAMES and isinstance(v, str) and v]
+        base = Path(bases[0]).expanduser() if len(bases) == 1 else None
 
         allowed = [Path(r) for r in roots]
         for name, raw in found:
@@ -314,7 +469,10 @@ class PolicyEngine:
                 # resolve() to collapse `..` and follow symlinks. Both matter:
                 # `/work/../../etc/passwd` and a symlink at /work/out → /etc are
                 # the same escape wearing different clothes.
-                candidate = Path(raw).expanduser().resolve()
+                p = Path(raw).expanduser()
+                if base is not None and not p.is_absolute():
+                    p = base / p
+                candidate = p.resolve()
             except (OSError, RuntimeError, ValueError) as exc:
                 return f"argument {name!r} is not a usable path ({exc}) — failing closed"
 
@@ -341,21 +499,29 @@ class PolicyEngine:
             # single-statement check and ruins your afternoon. A reporting grant
             # has no business issuing more than one statement, so ANY interior
             # `;` (a `;` with content after it) is refused — which also means the
-            # write-verb check below only has to reason about one statement.
+            # write checks below only have to reason about one statement.
             if ";" in stripped.rstrip(";"):
                 return f"read_only violated: argument {name!r} stacks multiple SQL statements"
-            stripped = _strip_leading_comments(stripped)
-            if stripped is None:
-                return f"read_only violated: argument {name!r} starts with a comment that could hide a statement"
-            hit = SQL_WRITE_LEADING.match(stripped)
-            if hit:
-                return f"read_only violated: argument {name!r} begins with the write verb {hit.group(1).upper()!r}"
-            if not SQL_LEADING_SELECT.match(stripped):
-                hit = SQL_WRITE_EMBEDDED.search(stripped)
+            for backslash_escapes in (False, True):
+                views = _sql_code_views(stripped, backslash_escapes=backslash_escapes)
+                if views is None:
+                    return (f"read_only violated: argument {name!r} has a string, quoted name or "
+                            "comment that never closes — failing closed")
+                code, code_and_comments = views
+                hit = SQL_WRITE_LEADING.match(code)
                 if hit:
-                    return f"read_only violated: argument {name!r} contains the write verb {hit.group(0).upper()!r}"
-            if SQL_SELECT_INTO.search(stripped):
-                return f"read_only violated: argument {name!r} uses SELECT … INTO, which writes a new table"
+                    return (f"read_only violated: argument {name!r} begins with the write verb "
+                            f"{hit.group(1).upper()!r}")
+                hit = SQL_WRITE_ANYWHERE.search(code_and_comments)
+                if hit:
+                    verb = " ".join(hit.group(0).upper().split())
+                    return f"read_only violated: argument {name!r} contains the write {verb!r}"
+                if SQL_SELECT_INTO.search(code_and_comments):
+                    return f"read_only violated: argument {name!r} uses SELECT … INTO, which writes"
+                hit = SQL_WRITE_FUNCTIONS.search(code_and_comments)
+                if hit:
+                    return (f"read_only violated: argument {name!r} calls {hit.group(1).lower()}(), "
+                            "which changes state")
         return None
 
     @staticmethod

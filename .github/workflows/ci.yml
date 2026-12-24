@@ -47,6 +47,31 @@ jobs:
       - name: Click through the dashboard against a running Warden
         run: python -m pytest -q tests/test_dashboard_ui.py -rs
 
+  reference-servers:
+    # Warden in front of the official filesystem and git MCP servers, so the
+    # argument names and result shapes real servers use stay covered.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: pip install -e ".[dev]"
+      - name: Install the reference servers
+        run: |
+          npm install --prefix "$RUNNER_TEMP/fs" @modelcontextprotocol/server-filesystem@1.0.0
+          python -m venv "$RUNNER_TEMP/gitvenv"
+          "$RUNNER_TEMP/gitvenv/bin/pip" install mcp-server-git==2026.12.18
+      - name: Run Warden against them
+        env:
+          WARDEN_TEST_FS_SERVER: ${{ runner.temp }}/fs/node_modules/.bin/mcp-server-filesystem
+          WARDEN_TEST_GIT_SERVER: ${{ runner.temp }}/gitvenv/bin/mcp-server-git
+        run: python -m pytest -q tests/test_real_servers.py -rs
+
   cluster:
     runs-on: ubuntu-latest
     services:
