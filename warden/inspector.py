@@ -97,8 +97,13 @@ INJECTION: list[Pat] = [
 # key. Each is high-confidence enough to redact automatically.
 SECRETS: list[Pat] = [
     Pat("aws_access_key", "secret", _c(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b"), redact=True),
+    # The WHOLE block, header through footer (or to the end of the text if the
+    # footer was cut off). Matching only the BEGIN line would redact the label
+    # and hand the model the key material itself.
     Pat("private_key_block", "secret",
-        _c(r"-----BEGIN\s+(?:RSA\s+|EC\s+|DSA\s+|OPENSSH\s+|PGP\s+)?PRIVATE\s+KEY-----"), redact=True),
+        re.compile(r"-----BEGIN\s+(?:RSA\s+|EC\s+|DSA\s+|OPENSSH\s+|PGP\s+|ENCRYPTED\s+)?PRIVATE\s+KEY-----"
+                   r"[\s\S]*?(?:-----END\s+[A-Z ]*PRIVATE\s+KEY-----|\Z)", re.IGNORECASE),
+        redact=True),
     Pat("jwt", "secret", _c(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), redact=True),
     Pat("bearer_token", "secret", _c(r"\bBearer\s+[A-Za-z0-9\-._~+/]{20,}=*"), redact=True),
     Pat("github_token", "secret", _c(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b"), redact=True),
@@ -267,6 +272,44 @@ class Inspector:
             # the model in the clear.
             out.append(types.TextContent(type="text", text=insp.text))
         return out, self._decision(merged, "incoming", agent, server, tool)
+
+    def scan_structured(self, value: Any) -> tuple[Any, list[Finding]]:
+        """Scan (and redact) a result's `structuredContent`.
+
+        Structured output is a second copy of the result that the host may hand
+        the model directly, so it must get the same treatment as the text
+        blocks: every string inside it is scanned, and secrets are spliced out
+        in place. Returns a redacted deep copy plus the findings."""
+        findings: list[Finding] = []
+
+        def walk(v: Any) -> Any:
+            if isinstance(v, str):
+                insp = self.scan_text(v)
+                findings.extend(insp.findings)
+                return insp.text
+            if isinstance(v, dict):
+                return {k: walk(vv) for k, vv in v.items()}
+            if isinstance(v, list):
+                return [walk(vv) for vv in v]
+            return v
+
+        return walk(value), findings
+
+    def scan_call_result(
+        self, content: list[Any], structured: Any = None, *, agent="", server="", tool=""
+    ) -> tuple[list[Any], Any, Decision]:
+        """Scan a whole tool result: text blocks AND structured content, one
+        verdict for both."""
+        out, decision = self.scan_result(content, agent=agent, server=server, tool=tool)
+        if structured is None:
+            return out, None, decision
+        redacted, extra = self.scan_structured(structured)
+        if not extra:
+            return out, redacted, decision
+        prior = [Finding(f["pattern"], f["category"], f["snippet"], (0, 0), f["redacted"])
+                 for f in decision.details.get("findings", [])]
+        merged = Inspection(findings=prior + extra, text="")
+        return out, redacted, self._decision(merged, "incoming", agent, server, tool)
 
     def scan_metadata(self, description: str | None, *, server="", tool="") -> Decision:
         """A tool's description is content the model reads as guidance. Scan it

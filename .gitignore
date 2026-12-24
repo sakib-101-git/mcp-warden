@@ -29,3 +29,9 @@ id_rsa*
 # OS
 .DS_Store
 Thumbs.db
+
+# Demo runtime state
+demo-workspace/
+
+# Dashboard UI check (npm ci in tests/dashboard)
+node_modules/

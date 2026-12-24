@@ -17,6 +17,21 @@ dependencies = [
 inspector = [
     "presidio-analyzer>=2.2",
 ]
+# Stateless multi-instance mode (cluster.backend: postgres): shared pins and
+# audit chain in Postgres, fleet-wide rate limits in Redis.
+cluster = [
+    "psycopg[binary]>=3.1",
+    "redis>=5.0",
+]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.23",
+]
+
+[project.scripts]
+mcp-warden = "warden.main:run"
+warden-admin = "warden.cli:main"
+warden-api = "warden.serve_api:main"
 
 [project.urls]
 Homepage = "https://github.com/sakib-101-git/mcp-warden"
@@ -28,3 +43,14 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["warden*"]
+
+[tool.setuptools.package-data]
+warden = ["dashboard/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "cluster: needs a reachable Postgres and Redis (WARDEN_TEST_POSTGRES_DSN / WARDEN_TEST_REDIS_URL)",
+]

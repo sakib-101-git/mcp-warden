@@ -417,6 +417,10 @@ def _parse_api(raw: Any, where: str) -> ApiConfig:
 def _parse_sampling(raw: Any, where: str) -> SamplingConfig:
     s = _reject_unknown(raw, SAMPLING_KEYS, where)
     backend = s.get("backend", "null")
+    if backend is None:
+        # YAML reads a bare `backend: null` as None; the documented way to turn
+        # the review off must not be a startup error.
+        backend = "null"
     if backend not in SAMPLING_BACKENDS:
         raise ConfigError(f"{where}.backend: expected one of {sorted(SAMPLING_BACKENDS)}, got {backend!r}")
     every = s.get("every", 20)

@@ -1,0 +1,72 @@
+# warden.demo.yaml — a self-contained demo: Warden in front of its own
+# deliberately untrustworthy test server (warden/demo_server.py). Needs nothing
+# but this repo's virtualenv — no Node, no network.
+#
+#   WARDEN_CONFIG=warden.demo.yaml python -m warden.main
+#
+# Run it from the repo root so the demo server's workspace (an argument, which
+# resolves against the working directory) and the policy's `path_within` (which
+# resolves against THIS file's directory) are the same folder.
+
+version: 1
+db: warden.demo.db
+
+downstreams:
+  - name: demo
+    command: python
+    args: ["-m", "warden.demo_server", "${WARDEN_DEMO_ROOT:-./demo-workspace}"]
+
+defaults:
+  action: deny
+
+agents:
+  default: default-agent
+  "claude-ai": claude-desktop
+
+policy:
+  # Hard block: destructive shell strings in ANY argument of ANY tool.
+  - match:
+      server: "*"
+      tool: "*"
+      arg_matches: { "*": "rm\\s+-rf\\s+/|:\\(\\)\\s*\\{\\s*:|\\bmkfs\\b|>\\s*/dev/sd" }
+    action: block
+
+  - match: { server: demo, tool: read_file }
+    action: allow
+    constraints:
+      path_within: ["./demo-workspace"]
+      max_len: 4096
+
+  - match: { server: demo, tool: list_directory }
+    action: allow
+    constraints:
+      path_within: ["./demo-workspace"]
+
+  # Writes pause for a human (approve them in the dashboard).
+  - match: { server: demo, tool: write_file }
+    action: elicit
+    constraints:
+      path_within: ["./demo-workspace"]
+
+  - match: { server: demo, tool: fetch_note }
+    action: allow
+    rate_limit: { per_minute: 30 }
+
+  - match: { server: demo, tool: add_numbers }
+    action: allow
+
+  - match: { server: demo, tool: run_command }
+    action: allow
+
+  # Allowed by policy, but its poisoned description gets it withheld anyway.
+  - match: { server: demo, tool: weather }
+    action: allow
+
+  # wipe_disk has no rule → default-deny → never shown to the host.
+
+api:
+  enabled: true
+  port: 8787
+
+sampling:
+  backend: null

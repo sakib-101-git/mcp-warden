@@ -1,0 +1,10 @@
+{
+  "name": "warden-dashboard-check",
+  "private": true,
+  "description": "Drives the real dashboard page in jsdom against a running Warden (see tests/test_dashboard_ui.py).",
+  "type": "module",
+  "devDependencies": {
+    "eventsource": "^3.0.0",
+    "jsdom": "^26.0.0"
+  }
+}
